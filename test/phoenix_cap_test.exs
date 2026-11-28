@@ -12,6 +12,39 @@ defmodule PhoenixCap.TestJSON do
   defdelegate decode(term), to: JSON
 end
 
+defmodule PhoenixCap.TestEndpointPipeline do
+  use Plug.Builder
+
+  plug(PhoenixCap)
+  plug(:next)
+
+  defp next(conn, _opts), do: Plug.Conn.send_resp(conn, 200, "next plug")
+end
+
+defmodule PhoenixCap.ScopedController do
+  use Phoenix.Controller, formats: [:html]
+  use PhoenixCap, only: [:create]
+
+  def new(conn, _params), do: send_resp(conn, 200, "form")
+  def create(conn, _params), do: send_resp(conn, 201, "created")
+end
+
+defmodule PhoenixCap.ProtectedController do
+  use Phoenix.Controller, formats: [:html]
+  use PhoenixCap
+
+  def index(conn, _params), do: send_resp(conn, 200, "protected")
+end
+
+defmodule PhoenixCap.TestEndpoint do
+  def config(:secret_key_base), do: String.duplicate("phoenix-cap-test", 5)
+end
+
+defmodule PhoenixCap.FailingTestToken do
+  def sign(_context, _salt, _payload), do: nil
+  def verify(_context, _salt, _token, _opts), do: :unexpected_response
+end
+
 defmodule PhoenixCap.TestToken do
   @behaviour PhoenixCap.Token
 
@@ -39,6 +72,7 @@ end
 
 defmodule PhoenixCapTest do
   use ExUnit.Case, async: false
+  import Phoenix.LiveViewTest, only: [render_component: 2]
   import Plug.Conn
   import Plug.Test
 
@@ -46,6 +80,9 @@ defmodule PhoenixCapTest do
   alias PhoenixCap.Store.ETS
 
   @opts PhoenixCap.TestRouter.init([])
+  @vector_token "0123456789abcdef0123456789abcdef0123456789abcdef01"
+  @vector_challenge %{c: 5, s: 32, d: 3}
+  @vector_solutions [4146, 1619, 11_542, 957, 3638]
 
   setup do
     Application.put_env(:phoenix_cap, :json_library, JSON)
@@ -63,12 +100,9 @@ defmodule PhoenixCapTest do
   end
 
   test "solution verification matches Cap's JavaScript challenge vectors" do
-    token = "0123456789abcdef0123456789abcdef0123456789abcdef01"
-    challenge = %{c: 5, s: 32, d: 3}
-
-    assert Challenge.prng("#{token}1", 32) == "2b5c4ca2fbc3e5066b0fb0573da6c475"
-    assert Challenge.prng("#{token}1d", 3) == "b94"
-    assert Challenge.verify_solutions(token, challenge, [4146, 1619, 11_542, 957, 3638]) == :ok
+    assert Challenge.prng("#{@vector_token}1", 32) == "2b5c4ca2fbc3e5066b0fb0573da6c475"
+    assert Challenge.prng("#{@vector_token}1d", 3) == "b94"
+    assert Challenge.verify_solutions(@vector_token, @vector_challenge, @vector_solutions) == :ok
   end
 
   test "Cap wasm odd-difficulty challenge vector verifies" do
@@ -110,6 +144,51 @@ defmodule PhoenixCapTest do
     assert is_integer(expires)
   end
 
+  test "the endpoint plug handles only its mounted path and halts after responding" do
+    pipeline = PhoenixCap.TestEndpointPipeline
+    challenge = pipeline.call(conn(:post, "/cap/challenge"), pipeline.init([]))
+    assert challenge.halted and challenge.status == 200
+    assert %{"challenge" => %{}} = JSON.decode!(challenge.resp_body)
+
+    for path <- ["/", "/challenge", "/caption", "/caps/challenge"] do
+      assert pipeline.call(conn(:get, path), pipeline.init([])).resp_body == "next plug"
+    end
+
+    missing = pipeline.call(conn(:get, "/cap/missing"), pipeline.init([]))
+    assert missing.halted and missing.status == 404
+  end
+
+  test "a custom mount serves assets and preserves the outer connection path" do
+    mount = PhoenixCap.init(at: "/security/cap/")
+    request = %{conn(:get, "/security/cap/assets/phoenix_cap.js") | script_name: ["app"]}
+    response = PhoenixCap.call(request, mount)
+    assert response.halted and response.status == 200
+    assert response.resp_body == File.read!("assets/phoenix_cap.js")
+    assert response.path_info == request.path_info
+    assert response.script_name == request.script_name
+
+    unrelated = conn(:get, "/security/captcha")
+    assert PhoenixCap.call(unrelated, mount) == unrelated
+  end
+
+  test "a scoped controller check consumes the token only for a protected action" do
+    request = conn(:post, "/signup")
+    {:ok, token, _expires} = PhoenixCap.Verification.issue(request)
+    submitted = conn(:post, "/signup", %{"cap-token" => token})
+    assert PhoenixCap.ScopedController.call(submitted, :new).resp_body == "form"
+    assert PhoenixCap.ScopedController.call(submitted, :create).status == 201
+
+    for failed <- [submitted, request, conn(:post, "/signup", %{"cap-token" => "invalid"})] do
+      response = PhoenixCap.ScopedController.call(failed, :create)
+      assert response.halted and response.status == 422
+    end
+  end
+
+  test "plain use PhoenixCap also requires a token for read actions" do
+    response = PhoenixCap.ProtectedController.call(conn(:get, "/"), :index)
+    assert response.halted and response.status == 422
+  end
+
   test "challenge token and expiry match Cap server defaults" do
     before_request = System.system_time(:millisecond)
     conn = dispatch(conn(:post, "/cap/challenge"))
@@ -134,6 +213,61 @@ defmodule PhoenixCapTest do
     conn = dispatch(conn(:post, "/cap/challenge"))
 
     assert %{"challenge" => %{"c" => 50}} = JSON.decode!(conn.resp_body)
+  end
+
+  test "the forwarded plug serves the widget, styles and WASM from the same route" do
+    for {path, type} <- [
+          {"phoenix_cap.js", "text/javascript"},
+          {"phoenix_cap.css", "text/css"},
+          {"cap.min.js", "text/javascript"},
+          {"wasm/cap_wasm_bg.wasm", "application/wasm"},
+          {"wasm/hashwx.wasm", "application/wasm"}
+        ] do
+      conn = dispatch(conn(:get, "/cap/assets/#{path}"))
+
+      assert conn.status == 200
+      assert get_resp_header(conn, "content-type") == [type]
+      assert conn.resp_body == File.read!("assets/#{path}")
+    end
+
+    assert dispatch(conn(:get, "/cap/assets/VERSIONS")).status == 404
+  end
+
+  test "the HEEx components support a custom endpoint and form ownership" do
+    assets = render_component(&PhoenixCap.Components.assets/1, %{endpoint: "/nested/cap/"})
+    assert assets =~ ~s(href="/nested/cap/assets/phoenix_cap.css")
+    assert assets =~ ~s(src="/nested/cap/assets/phoenix_cap.js")
+
+    widget =
+      render_component(&PhoenixCap.Components.widget/1, %{
+        endpoint: "/nested/cap",
+        id: "captcha",
+        form: "signup"
+      })
+
+    assert widget =~ ~s(<phoenix-cap id="captcha" form="signup" required)
+    assert widget =~ ~s(data-cap-api-endpoint="/nested/cap")
+    assert widget =~ ~s(phx-update="ignore")
+  end
+
+  test "default JSON and Phoenix token work across the endpoint and LiveView" do
+    for key <- [:json_library, :token_module, :token_context] do
+      Application.delete_env(:phoenix_cap, key)
+    end
+
+    conn =
+      :post
+      |> conn("/cap/challenge")
+      |> put_private(:phoenix_endpoint, PhoenixCap.TestEndpoint)
+      |> dispatch()
+
+    assert %{"challenge" => %{"c" => 50}} = JSON.decode!(conn.resp_body)
+    assert {:ok, token, _expires} = PhoenixCap.Verification.issue(conn)
+
+    socket = %Phoenix.LiveView.Socket{endpoint: PhoenixCap.TestEndpoint}
+    assert PhoenixCap.verify(socket, token) == :ok
+    assert PhoenixCap.verify(conn, token) == {:error, :used_or_unknown}
+    assert PhoenixCap.verify(conn, "") == {:error, :missing_token}
   end
 
   test "valid proof-of-work redeems and verifies once" do
@@ -212,12 +346,12 @@ defmodule PhoenixCapTest do
   end
 
   test "redeem rejects too many solutions" do
-    challenge = create_challenge()
-    solutions = solve(challenge) ++ [0]
+    body = solved_challenge()
+    body = Map.update!(body, "solutions", &(&1 ++ [0]))
 
     conn =
       :post
-      |> conn("/cap/redeem", JSON.encode!(%{token: challenge["token"], solutions: solutions}))
+      |> conn("/cap/redeem", JSON.encode!(body))
       |> put_req_header("content-type", "application/json")
       |> dispatch()
 
@@ -252,12 +386,11 @@ defmodule PhoenixCapTest do
   end
 
   test "verify token can use configured token context without a conn" do
-    challenge = create_challenge()
-    solutions = solve(challenge)
+    body = solved_challenge()
 
     redeem_conn =
       :post
-      |> conn("/cap/redeem", JSON.encode!(%{token: challenge["token"], solutions: solutions}))
+      |> conn("/cap/redeem", JSON.encode!(body))
       |> put_req_header("content-type", "application/json")
       |> dispatch()
 
@@ -267,12 +400,11 @@ defmodule PhoenixCapTest do
 
   test "custom token salt is passed to configured token module" do
     Application.put_env(:phoenix_cap, :token_salt, "my-cap-token")
-    challenge = create_challenge()
-    solutions = solve(challenge)
+    body = solved_challenge()
 
     redeem_conn =
       :post
-      |> conn("/cap/redeem", JSON.encode!(%{token: challenge["token"], solutions: solutions}))
+      |> conn("/cap/redeem", JSON.encode!(body))
       |> put_req_header("content-type", "application/json")
       |> dispatch()
 
@@ -281,12 +413,11 @@ defmodule PhoenixCapTest do
   end
 
   test "changing token salt rejects previously issued tokens" do
-    challenge = create_challenge()
-    solutions = solve(challenge)
+    body = solved_challenge()
 
     redeem_conn =
       :post
-      |> conn("/cap/redeem", JSON.encode!(%{token: challenge["token"], solutions: solutions}))
+      |> conn("/cap/redeem", JSON.encode!(body))
       |> put_req_header("content-type", "application/json")
       |> dispatch()
 
@@ -298,12 +429,11 @@ defmodule PhoenixCapTest do
   end
 
   test "custom token module can be configured" do
-    challenge = create_challenge()
-    solutions = solve(challenge)
+    body = solved_challenge()
 
     redeem_conn =
       :post
-      |> conn("/cap/redeem", JSON.encode!(%{token: challenge["token"], solutions: solutions}))
+      |> conn("/cap/redeem", JSON.encode!(body))
       |> put_req_header("content-type", "application/json")
       |> dispatch()
 
@@ -315,12 +445,11 @@ defmodule PhoenixCapTest do
 
   test "redeem fails clearly when token module is not configured" do
     Application.delete_env(:phoenix_cap, :token_module)
-    challenge = create_challenge()
-    solutions = solve(challenge)
+    body = solved_challenge()
 
     conn =
       :post
-      |> conn("/cap/redeem", JSON.encode!(%{token: challenge["token"], solutions: solutions}))
+      |> conn("/cap/redeem", JSON.encode!(body))
       |> put_req_header("content-type", "application/json")
       |> dispatch()
 
@@ -329,14 +458,13 @@ defmodule PhoenixCapTest do
   end
 
   test "redeem accepts body params parsed by an upstream parser" do
-    challenge = create_challenge()
-    solutions = solve(challenge)
+    body = solved_challenge()
 
     conn =
       :post
       |> conn("/redeem")
       |> Map.put(:path_info, ["redeem"])
-      |> Map.put(:body_params, %{"token" => challenge["token"], "solutions" => solutions})
+      |> Map.put(:body_params, body)
       |> PhoenixCap.Plug.call([])
 
     assert %{"success" => true, "token" => token} = JSON.decode!(conn.resp_body)
@@ -411,6 +539,62 @@ defmodule PhoenixCapTest do
     conn = dispatch(conn(:post, "/cap/other"))
 
     assert conn.status == 404
+  end
+
+  test "configuration errors are detected while initializing the plugs" do
+    assert_raise ArgumentError, ~r/absolute URL path/, fn -> PhoenixCap.init(at: "cap") end
+
+    assert_raise ArgumentError, ~r/controller action atoms/, fn ->
+      PhoenixCap.RequireToken.init(only: ["create"])
+    end
+  end
+
+  test "direct protocol verification rejects malformed solutions" do
+    refute Challenge.verify_challenge_pair("salt", "0", nil)
+
+    assert {:error, :invalid_solution} =
+             Challenge.verify_solutions("token", %{c: 1, s: 4, d: 1}, ["invalid"])
+  end
+
+  test "failed signing prevents redemption and malformed adapter responses fail verification" do
+    Application.put_env(:phoenix_cap, :token_module, PhoenixCap.FailingTestToken)
+    request = conn(:post, "/redeem")
+    assert {:error, "Invalid body"} = Challenge.redeem(request, solved_challenge())
+    assert PhoenixCap.verify(request, "bad") == {:error, :invalid}
+  end
+
+  test "an endpoint module verifies directly and a bare connection needs token configuration" do
+    Application.delete_env(:phoenix_cap, :token_context)
+    Application.delete_env(:phoenix_cap, :token_module)
+    conn = put_private(conn(:post, "/redeem"), :phoenix_endpoint, PhoenixCap.TestEndpoint)
+    {:ok, token, _expires} = PhoenixCap.Verification.issue(conn)
+    assert PhoenixCap.verify(PhoenixCap.TestEndpoint, token) == :ok
+    assert PhoenixCap.verify(token) == {:error, :missing_token_module}
+  end
+
+  test "scheduled cleanup removes expired entries and preserves live tokens" do
+    now = System.system_time(:millisecond)
+    ETS.put_token("expired", now - 1)
+    ETS.put_token("active", now + 60_000)
+    send(ETS, :cleanup)
+    :sys.get_state(ETS)
+    assert ETS.take_token("expired") == {:error, :not_found}
+    assert {:ok, _expires} = ETS.take_token("active")
+  end
+
+  test "redeem rejects a request body larger than the read limit" do
+    conn = dispatch(conn(:post, "/cap/redeem", :binary.copy(" ", 8_000_001)))
+    assert %{"success" => false, "message" => "Invalid body"} = JSON.decode!(conn.resp_body)
+  end
+
+  # Reuse a solved Cap vector when a test exercises redemption or signing.
+  defp solved_challenge do
+    ETS.put_challenge(@vector_token, %{
+      challenge: @vector_challenge,
+      expires: System.system_time(:millisecond) + 60_000
+    })
+
+    %{"token" => @vector_token, "solutions" => @vector_solutions}
   end
 
   defp create_challenge do

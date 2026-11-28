@@ -1,11 +1,11 @@
-defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
+defmodule Mix.Tasks.PhoenixCap.Update do
   @moduledoc """
   Updates bundled Cap widget and WASM assets from npm.
 
-      mix phoenix_cap.update_assets
-      mix phoenix_cap.update_assets --widget latest --wasm latest
-      mix phoenix_cap.update_assets --widget 0.1.50 --wasm 0.0.7
-      mix phoenix_cap.update_assets --no-wasm
+      mix phoenix_cap.update
+      mix phoenix_cap.update --widget latest --wasm latest
+      mix phoenix_cap.update --widget 0.1.65 --wasm 0.0.8
+      mix phoenix_cap.update --no-wasm
 
   The task intentionally uses `npm pack` instead of depending on a JavaScript
   package manager layout in this repository. It copies only the files
@@ -21,12 +21,12 @@ defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
 
   @widget_files [
     {"cap.min.js", "cap.min.js"},
-    {"cap.compat.min.js", "cap.compat.min.js"},
     {"cap-floating.min.js", "cap-floating.min.js"},
     {"cap.d.ts", "cap.d.ts"},
     {"wasm-hashes.min.js", "wasm-hashes.min.js"},
     {"LICENSE", "CAP_WIDGET_LICENSE"}
   ]
+  @optional_widget_files [{"cap.compat.min.js", "cap.compat.min.js"}]
 
   @wasm_files [
     {"browser/cap_wasm_bg.wasm", "wasm/cap_wasm_bg.wasm"},
@@ -34,8 +34,11 @@ defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
     {"browser/cap_wasm.d.ts", "wasm/cap_wasm.d.ts"},
     {"browser/cap_wasm_bg.wasm.d.ts", "wasm/cap_wasm_bg.wasm.d.ts"}
   ]
+  @optional_wasm_files [{"browser/hashwx.wasm", "wasm/hashwx.wasm"}]
 
   @impl Mix.Task
+  @doc "Downloads widget and browser WASM assets and records their versions in the destination."
+  @spec run([String.t()]) :: :ok | nil
   def run(args) do
     {opts, _argv, invalid} =
       OptionParser.parse(args,
@@ -56,15 +59,16 @@ defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
     wasm_version = Keyword.get(opts, :wasm, "latest")
     include_wasm? = !Keyword.get(opts, :no_wasm, false)
 
-    File.mkdir_p!(assets_dir)
-
-    widget = update_package!(@widget_package, widget_version, assets_dir, @widget_files)
+    widget = read_package!(@widget_package, widget_version, @widget_files, @optional_widget_files)
 
     wasm =
       if include_wasm? do
-        update_package!(@wasm_package, wasm_version, assets_dir, @wasm_files)
+        read_package!(@wasm_package, wasm_version, @wasm_files, @optional_wasm_files)
       end
 
+    File.mkdir_p!(assets_dir)
+    write_assets!(assets_dir, widget.files)
+    if wasm, do: write_assets!(assets_dir, wasm.files)
     write_versions!(assets_dir, widget, wasm)
 
     Mix.shell().info("Updated Cap assets in #{assets_dir}")
@@ -75,21 +79,49 @@ defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
     end
   end
 
-  defp update_package!(package, requested_version, assets_dir, files) do
+  defp read_package!(package, requested_version, required_files, optional_files) do
     version = resolve_version!(package, requested_version)
 
     with_tmp_dir(fn tmp_dir ->
       package_dir = download_package!(package, version, tmp_dir)
 
-      Enum.each(files, fn {source, destination} ->
-        source_path = Path.join(package_dir, source)
-        destination_path = Path.join(assets_dir, destination)
+      required =
+        Enum.map(required_files, fn {source, destination} ->
+          {destination, File.read!(Path.join(package_dir, source))}
+        end)
 
-        File.mkdir_p!(Path.dirname(destination_path))
-        File.cp!(source_path, destination_path)
-      end)
+      optional =
+        Enum.map(optional_files, fn {source, destination} ->
+          {destination, read_optional_file!(Path.join(package_dir, source))}
+        end)
 
-      %{package: package, version: version}
+      %{version: version, files: required ++ optional}
+    end)
+  end
+
+  defp read_optional_file!(path) do
+    case File.read(path) do
+      {:ok, contents} -> contents
+      {:error, :enoent} -> nil
+      {:error, reason} -> raise File.Error, reason: reason, action: "read file", path: path
+    end
+  end
+
+  defp write_assets!(assets_dir, files) do
+    Enum.each(files, fn
+      {name, nil} ->
+        path = Path.join(assets_dir, name)
+
+        case File.rm(path) do
+          :ok -> :ok
+          {:error, :enoent} -> :ok
+          {:error, reason} -> raise File.Error, reason: reason, action: "remove file", path: path
+        end
+
+      {name, contents} ->
+        path = Path.join(assets_dir, name)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, contents)
     end)
   end
 
@@ -115,7 +147,14 @@ defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
   defp download_package!(package, version, tmp_dir) do
     case System.cmd(
            "npm",
-           ["pack", "#{package}@#{version}", "--pack-destination", tmp_dir, "--silent"],
+           [
+             "pack",
+             "#{package}@#{version}",
+             "--pack-destination",
+             tmp_dir,
+             "--ignore-scripts",
+             "--silent"
+           ],
            stderr_to_stdout: true
          ) do
       {output, 0} ->
@@ -140,26 +179,31 @@ defmodule Mix.Tasks.PhoenixCap.UpdateAssets do
     end
   end
 
-  defp write_versions!(assets_dir, widget, nil) do
-    File.write!(Path.join(assets_dir, "VERSIONS"), """
-    # Generated by mix phoenix_cap.update_assets
-    #{@widget_package}=#{widget.version}
-    """)
-  end
-
   defp write_versions!(assets_dir, widget, wasm) do
-    File.write!(Path.join(assets_dir, "VERSIONS"), """
-    # Generated by mix phoenix_cap.update_assets
-    #{@widget_package}=#{widget.version}
-    #{@wasm_package}=#{wasm.version}
-    """)
+    path = Path.join(assets_dir, "VERSIONS")
+
+    wasm_line =
+      if wasm do
+        ["#{@wasm_package}=#{wasm.version}"]
+      else
+        (read_optional_file!(path) || "")
+        |> String.split("\n")
+        |> Enum.filter(&String.starts_with?(&1, "#{@wasm_package}="))
+      end
+
+    lines = [
+      "# Generated by mix phoenix_cap.update",
+      "#{@widget_package}=#{widget.version}"
+    ]
+
+    File.write!(path, Enum.join(lines ++ wasm_line, "\n") <> "\n")
   end
 
   defp with_tmp_dir(fun) do
-    tmp_dir =
-      Path.join(System.tmp_dir!(), "phoenix_cap_assets_#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    tmp_dir = Path.join(System.tmp_dir!(), "phoenix_cap_assets_#{suffix}")
 
-    File.mkdir_p!(tmp_dir)
+    File.mkdir!(tmp_dir)
 
     try do
       fun.(tmp_dir)

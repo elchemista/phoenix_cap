@@ -1,0 +1,17 @@
+:where(:root) {
+  --cap-background: transparent;
+  --cap-color: currentColor;
+  --cap-border-color: currentColor;
+  --cap-checkbox-border: 1px solid var(--cap-border-color);
+  --cap-checkbox-background: transparent;
+  --cap-spinner-color: currentColor;
+  --cap-spinner-background-color: var(--cap-border-color);
+  --cap-focus-ring: currentColor;
+  --cap-troubleshoot-color: currentColor;
+}
+
+@supports (color: color-mix(in srgb, black, transparent)) {
+  :where(:root) {
+    --cap-border-color: color-mix(in srgb, currentColor 28%, transparent);
+  }
+}

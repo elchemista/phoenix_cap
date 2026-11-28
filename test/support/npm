@@ -1,0 +1,17 @@
+#!/bin/sh
+# Offline npm stand-in. Each test provides versions and package archives beside this script.
+set -eu
+fixtures=$(dirname "$0")
+case "$1" in
+  view)
+    cat "$fixtures/${2##*/}.version"
+    ;;
+  pack)
+    archive="${2##*/}.tgz"
+    cp "$fixtures/$archive" "$4/package.tgz"
+    echo 'package.tgz'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
