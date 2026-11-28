@@ -132,7 +132,7 @@ Listen on the `<phoenix-cap>` element. The bundled widget dispatches these DOM e
 | `progress` | `detail.progress` | Solver progress as a percentage |
 | `solve` | `detail.token` | The server issued a token for this challenge |
 | `error` | `detail.code`, `detail.message` | The widget could not solve or redeem the challenge |
-| `reset` | No payload required | The widget cleared its current state |
+| `reset` | No payload required | The widget cleared its current state. Listen directly on the widget. |
 
 To start a solve from your own button, wait for the web component to load
 and call `solve()`. It returns a promise and can reject on failure.

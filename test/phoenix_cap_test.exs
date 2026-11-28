@@ -105,25 +105,23 @@ defmodule PhoenixCapTest do
     assert Challenge.verify_solutions(@vector_token, @vector_challenge, @vector_solutions) == :ok
   end
 
+  # Reference nonces returned by solve_pow in the bundled browser WebAssembly.
   test "Cap wasm odd-difficulty challenge vector verifies" do
-    salt = "02679e6558"
-    target = "eeffc"
-    nonce = solve_one(salt, target, 0)
-
-    assert Challenge.verify_challenge_pair(salt, target, nonce)
+    assert Challenge.verify_challenge_pair("02679e6558", "eeffc", 1_127_415)
   end
 
-  test "Cap wasm challenge vectors verify after solving" do
+  test "Cap wasm challenge vectors verify" do
     vectors = [
-      ["e455cea65e98bc3c36287f43769da211", "dceb"],
-      ["fb8d25f6abac5aa9b6360051f37e010b", "93f1"],
-      ["91ef47db578fbeb2565d3f9c82bb7960", "3698"],
-      ["b7ad7667486a691cda8ef297098f64a7", "d72a"],
-      ["1aca3fb7cef7a2be0dee563ed4136758", "3b58"]
+      {"e455cea65e98bc3c36287f43769da211", "dceb", 63_625},
+      {"fb8d25f6abac5aa9b6360051f37e010b", "93f1", 62_420},
+      {"91ef47db578fbeb2565d3f9c82bb7960", "3698", 42_515},
+      {"b7ad7667486a691cda8ef297098f64a7", "d72a", 32_395},
+      {"1aca3fb7cef7a2be0dee563ed4136758", "3b58", 53_368}
     ]
 
-    for [salt, target] <- vectors do
-      assert Challenge.verify_challenge_pair(salt, target, solve_one(salt, target, 0))
+    for {salt, target, nonce} <- vectors do
+      assert Challenge.verify_challenge_pair(salt, target, nonce)
+      refute Challenge.verify_challenge_pair(salt, target, nonce - 1)
     end
   end
 
@@ -301,6 +299,21 @@ defmodule PhoenixCapTest do
     assert %{"success" => false, "message" => "Invalid body"} = JSON.decode!(conn.resp_body)
   end
 
+  test "concurrent requests can redeem a challenge and consume its Phoenix token only once" do
+    Application.delete_env(:phoenix_cap, :token_module)
+    Application.delete_env(:phoenix_cap, :token_context)
+    endpoint = PhoenixCap.TestEndpoint
+    conn = put_private(conn(:post, "/cap/redeem"), :phoenix_endpoint, endpoint)
+    body = solved_challenge()
+
+    redemptions = run_concurrently(fn -> Challenge.redeem(conn, body) end)
+    assert [token] = for({:ok, %{token: token}} <- redemptions, do: token)
+    assert Enum.count(redemptions, &(&1 == {:error, "Challenge invalid or expired"})) == 15
+
+    checks = run_concurrently(fn -> PhoenixCap.verify(endpoint, token) end)
+    assert Enum.frequencies(checks) == %{:ok => 1, {:error, :used_or_unknown} => 15}
+  end
+
   test "redeem rejects missing solutions" do
     conn =
       :post
@@ -409,6 +422,7 @@ defmodule PhoenixCapTest do
       |> dispatch()
 
     assert %{"success" => true, "token" => verify_token} = JSON.decode!(redeem_conn.resp_body)
+    assert {:ok, _} = PhoenixCap.TestToken.verify(:test_context, "my-cap-token", verify_token, [])
     assert PhoenixCap.verify(redeem_conn, verify_token) == :ok
   end
 
@@ -604,6 +618,25 @@ defmodule PhoenixCapTest do
 
   defp dispatch(conn) do
     PhoenixCap.TestRouter.call(conn, @opts)
+  end
+
+  defp run_concurrently(operation) do
+    parent = self()
+
+    tasks =
+      for _ <- 1..16 do
+        Task.async(fn ->
+          send(parent, {:ready, self()})
+
+          receive do
+            :start -> operation.()
+          end
+        end)
+      end
+
+    for %{pid: pid} <- tasks, do: assert_receive({:ready, ^pid}, 5_000)
+    for %{pid: pid} <- tasks, do: send(pid, :start)
+    Task.await_many(tasks)
   end
 
   defp solve(%{"token" => token, "challenge" => %{"c" => count, "s" => size, "d" => difficulty}}) do

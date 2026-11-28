@@ -9,6 +9,14 @@ if (!customElements.get("phoenix-cap")) {
   class PhoenixCapWidget extends CapWidget {
     static observedAttributes = [...CapWidget.observedAttributes, "form"];
 
+    constructor() {
+      super();
+      // LiveView handles bubbling reset events as native form resets.
+      this.addEventListener("reset", event => {
+        if (event.target === this) event.stopPropagation();
+      });
+    }
+
     async connectedCallback() {
       await super.connectedCallback();
       this.#associateInput();

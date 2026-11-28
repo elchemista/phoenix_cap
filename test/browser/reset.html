@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PhoenixCap widget and form reset events</title>
+
+<form id="signup">
+  <phoenix-cap id="inside" data-cap-api-endpoint="/cap" required></phoenix-cap>
+</form>
+<phoenix-cap id="outside" form="signup" data-cap-api-endpoint="/cap" required></phoenix-cap>
+<output id="result"></output>
+
+<script type="module">
+  import "../../assets/phoenix_cap.js";
+
+  const form = document.getElementById("signup");
+  const inside = document.getElementById("inside");
+  const outside = document.getElementById("outside");
+  const resets = [];
+  const windowTargets = [];
+
+  inside.addEventListener("reset", () => resets.push(inside));
+  outside.addEventListener("reset", () => resets.push(outside));
+  window.addEventListener("reset", event => windowTargets.push(event.target));
+
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  try {
+    outside.reset();
+    check(resets.length === 1 && resets[0] === outside, "The widget listener missed reset");
+    check(windowTargets.length === 0, "The widget sent a reset to the form event handler");
+
+    resets.length = 0;
+    form.reset();
+    check(resets.length === 2 && resets.includes(inside) && resets.includes(outside),
+      "The native form reset must reset both associated widgets once");
+    check(windowTargets.length === 1 && windowTargets[0] === form,
+      "The form event handler must receive only the native form reset");
+    document.getElementById("result").textContent = "PASS";
+  } catch (error) {
+    document.getElementById("result").textContent = error.message;
+  }
+</script>

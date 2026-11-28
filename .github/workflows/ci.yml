@@ -30,6 +30,11 @@ jobs:
       - run: mix compile --warnings-as-errors
       - name: Run tests and enforce 90% line coverage
         run: mix test --cover --warnings-as-errors
+      - name: Check widget and form reset events in Chrome
+        run: |
+          google-chrome --headless --no-sandbox --allow-file-access-from-files --dump-dom \
+            "file://$PWD/test/browser/reset.html" > "$RUNNER_TEMP/widget-reset.html"
+          grep -F '<output id="result">PASS</output>' "$RUNNER_TEMP/widget-reset.html"
       - run: mix credo --strict
       - run: mix dialyzer
       - run: mix docs --warnings-as-errors
