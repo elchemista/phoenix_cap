@@ -12,17 +12,16 @@ result inside Phoenix.
 
 ## Installation
 
-To install from GitHub, add this dependency to `mix.exs`.
+To install PhoenixCap from [Hex](https://hex.pm/packages/phoenix_cap), add it to your dependencies in `mix.exs`.
 
 ```elixir
 def deps do
   [
-    {:phoenix_cap, github: "elchemista/phoenix_cap"}
+    {:phoenix_cap, "~> 0.1.0"}
   ]
 end
 ```
 
-Once version 0.1.0 is available on Hex, you can use `{:phoenix_cap, "~> 0.1.0"}`.
 Run `mix deps.get`. The examples below use Elixir 1.19 or later and a Phoenix app
 with `phoenix_live_view` for the HEEx components.
 
